@@ -10,6 +10,31 @@ async function viaGoogle(q, from, to) {
   return (j[0] || []).map((x) => x[0] || "").join("");
 }
 
+// LibreTranslate : gratuit si on l'héberge soi-même (ou via un serveur dont on a la clé).
+// Configuré par variables d'environnement Vercel : LIBRETRANSLATE_URL (obligatoire pour l'activer)
+// et LIBRETRANSLATE_KEY (si le serveur en demande une). Sans URL, cette étape est simplement ignorée.
+const LT_LANG = { auto: "auto", en: "en", fr: "fr", es: "es", ja: "ja", ko: "ko", "zh-CN": "zh" };
+let ltDownUntil = 0;
+async function viaLibre(q, from, to) {
+  const base = (process.env.LIBRETRANSLATE_URL || "").trim().replace(/\/+$/, "");
+  if (!/^https?:\/\//i.test(base)) throw new Error("libretranslate non configuré");
+  const source = LT_LANG[from], target = LT_LANG[to];
+  if (!source || !target || target === "auto") throw new Error("langue non gérée");
+  if (Date.now() < ltDownUntil) throw new Error("libretranslate en pause");
+  const body = { q, source, target, format: "text" };
+  if (process.env.LIBRETRANSLATE_KEY) body.api_key = process.env.LIBRETRANSLATE_KEY;
+  let r;
+  try {
+    r = await fetch(base + "/translate", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(8000) });
+  } catch (e) { ltDownUntil = Date.now() + 60000; throw e; }
+  // clé refusée, quota ou panne : on met le service de côté une minute pour ne pas ralentir chaque phrase
+  if (r.status === 401 || r.status === 403 || r.status === 429 || r.status >= 500) ltDownUntil = Date.now() + 60000;
+  if (!r.ok) throw new Error("libretranslate " + r.status);
+  const j = await r.json();
+  return (j && j.translatedText) || "";
+}
+
 async function viaMyMemory(q, from, to) {
   const url = "https://api.mymemory.translated.net/get?q=" + encodeURIComponent(q.slice(0, 450)) +
     "&langpair=" + encodeURIComponent(from === "auto" ? "en" : from) + "|" + encodeURIComponent(to);
@@ -57,7 +82,7 @@ module.exports = async (req, res) => {
       // Un résultat identique au texte d'origine = non traduit : on essaie l'autre service avant de l'accepter.
       const norm = (x) => x.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
       let same = "";
-      for (const svc of [viaGoogle, viaGoogle, viaMyMemory]) {
+      for (const svc of [viaLibre, viaGoogle, viaGoogle, viaMyMemory]) {
         try {
           const r = await svc(q, from, to);
           if (!r) continue;
