@@ -17,7 +17,10 @@ async function viaMyMemory(q, from, to) {
   if (!r.ok) throw new Error("mymemory " + r.status);
   const j = await r.json();
   if (j.responseStatus && Number(j.responseStatus) !== 200) throw new Error("mymemory " + j.responseStatus);
-  return (j.responseData && j.responseData.translatedText) || "";
+  const t = (j.responseData && j.responseData.translatedText) || "";
+  // MyMemory renvoie parfois un message de quota ou d'erreur à la place de la traduction.
+  if (/MYMEMORY WARNING|QUERY LENGTH LIMIT|INVALID (LANGUAGE|EMAIL)|PLEASE SELECT TWO DISTINCT/i.test(t)) throw new Error("mymemory quota");
+  return t;
 }
 
 // Limite le nombre de requêtes simultanées pour éviter d'être bloqué (429).
@@ -41,9 +44,19 @@ module.exports = async (req, res) => {
     const one = async (t) => {
       const q = String(t).slice(0, 1500).trim();
       if (!q) return "";
-      try { return await viaGoogle(q, from, to); } catch (_) {}
-      try { return await viaMyMemory(q, from, to); } catch (_) {}
-      return "";
+      // Un résultat identique au texte d'origine = non traduit : on essaie l'autre service avant de l'accepter.
+      const norm = (x) => x.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+      let same = "";
+      for (const svc of [viaGoogle, viaGoogle, viaMyMemory]) {
+        try {
+          const r = await svc(q, from, to);
+          if (!r) continue;
+          if (from !== to && norm(r) === norm(q)) { same = r; continue; }
+          return r;
+        } catch (_) {}
+      }
+      // Rien n'a pu traduire cette phrase : on n'affiche pas d'anglais déguisé (sauf interjections et noms courts).
+      return q.split(/\s+/).length <= 2 ? same : "";
     };
     res.json({ out: await pool(texts, 6, one) });
   } catch (e) {
