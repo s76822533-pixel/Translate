@@ -24,8 +24,8 @@
   figure img { display:block; width:100%; height:auto; min-height:80px; }
   .layer { position:absolute; inset:0; }
   .bub { position:absolute; display:flex; align-items:center; justify-content:center; text-align:center;
-    background:#fff; color:#111; box-shadow:0 0 0 2px #fff; border-radius:.6em; padding:.25em .4em; line-height:1.15;
-    font-weight:600; word-break:break-word; hyphens:auto; }
+    background:#fff; color:#111; border-radius:.9em; padding:.1em .3em; line-height:1.15;
+    font-weight:600; word-break:break-word; hyphens:auto; overflow:hidden; }
   .bub.peek { opacity:0; }
   body.orig .layer { display:none; }
   figure.busy::after { content:"Traduction…"; position:absolute; top:8px; left:8px; background:rgba(0,0,0,.7); color:#fff; font-size:12px; padding:3px 8px; border-radius:99px; }
@@ -140,7 +140,6 @@ async function getWorker(lang) {
         status("Téléchargement de la langue " + Math.round((m.progress || 0) * 100) + " %");
     },
   });
-  await worker.setParameters({ tessedit_pageseg_mode: "11" });
   workerLang = lang;
   return worker;
 }
@@ -163,50 +162,177 @@ function prepare(img) {
   s = Math.min(s, Math.sqrt(16e6 / (w * h)), 16000 / h, 16000 / w);
   const c = document.createElement("canvas");
   c.width = Math.round(w * s); c.height = Math.round(h * s);
-  const ctx = c.getContext("2d");
+  const ctx = c.getContext("2d", { willReadFrequently: true });
   ctx.drawImage(img, 0, 0, c.width, c.height);
   const px = ctx.getImageData(0, 0, c.width, c.height), d = px.data;
+  const rgb = new Uint8ClampedArray(d); // couleurs d’origine, pour recopier la couleur des bulles
   for (let i = 0; i < d.length; i += 4) {
     let g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
     g = Math.max(0, Math.min(255, (g - 128) * 1.3 + 128));
     d[i] = d[i + 1] = d[i + 2] = g;
   }
   ctx.putImageData(px, 0, 0);
-  return c;
+  return { c, rgb, gray: d };
 }
 
-function collectLines(d) {
-  const ls = [];
-  for (const b of d.blocks || []) for (const p of b.paragraphs || []) for (const l of p.lines || []) ls.push(l);
-  if (!ls.length) for (const l of d.lines || []) ls.push(l);
-  return ls
-    .map((l) => ({ text: (l.text || "").replace(/(^|\s)\|(?=['’\s]|$)/g, "$1I").replace(/[|_~]+/g, " ").trim(), conf: l.confidence, x0: l.bbox.x0, y0: l.bbox.y0, x1: l.bbox.x1, y1: l.bbox.y1 }))
-    .filter((l) => l.conf >= 40 && l.text.length > 1 && /[\p{L}\p{N}]/u.test(l.text));
-}
+/* ---------- Détection des bulles ----------
+   Une bulle = une zone claire et unie, entourée d’un contour sombre, qui contient
+   plusieurs petites taches sombres (les lettres). Tout le reste (dessin, motifs,
+   ombres) est ignoré : c’est ce qui évitait de « traduire » le décor. */
+const DARK = 100;
 
-function group(lines, vert) {
-  const p = lines.map((_, i) => i);
-  const f = (i) => (p[i] === i ? i : (p[i] = f(p[i])));
-  for (let i = 0; i < lines.length; i++) for (let j = i + 1; j < lines.length; j++) {
-    const a = lines[i], b = lines[j];
-    const wa = a.x1 - a.x0, wb = b.x1 - b.x0, ha = a.y1 - a.y0, hb = b.y1 - b.y0;
-    const gapY = Math.max(a.y0, b.y0) - Math.min(a.y1, b.y1);
-    const gapX = Math.max(a.x0, b.x0) - Math.min(a.x1, b.x1);
-    const ovX = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
-    const ovY = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
-    const rowsNear = gapY < Math.max(ha, hb) * 0.9 && ovX > Math.min(wa, wb) * 0.3;
-    const colsNear = vert && gapX < Math.max(wa, wb) * 0.9 && ovY > Math.min(ha, hb) * 0.3;
-    if (rowsNear || colsNear) p[f(i)] = f(j);
+function segment(P) {
+  const W = P.c.width, H = P.c.height, d = P.gray;
+  const f = Math.max(1, Math.ceil(Math.sqrt(W * H / 3e6)));
+  const w = Math.ceil(W / f), h = Math.ceil(H / f), n = w * h;
+  const mn = new Uint8Array(n).fill(255), sm = new Uint32Array(n), ct = new Uint16Array(n);
+  for (let y = 0; y < H; y++) {
+    const r = ((y / f) | 0) * w;
+    for (let x = 0; x < W; x++) {
+      const i = r + ((x / f) | 0), v = d[(y * W + x) * 4];
+      if (v < mn[i]) mn[i] = v;
+      sm[i] += v; ct[i]++;
+    }
   }
-  const m = new Map();
-  lines.forEach((l, i) => { const r = f(i); if (!m.has(r)) m.set(r, []); m.get(r).push(l); });
-  return [...m.values()].map((ls) => {
-    ls.sort(vert ? (a, b) => b.x0 - a.x0 || a.y0 - b.y0 : (a, b) => a.y0 - b.y0 || a.x0 - b.x0);
-    let text = ls.map((l) => l.text).join(CJK_RX.test(ls[0].text) ? "" : " ").replace(/\s+/g, " ").trim();
-    text = text.replace(new RegExp("([" + CJK + "])\\s+(?=[" + CJK + "])", "g"), "$1");
-    return { text, x0: Math.min(...ls.map((l) => l.x0)), y0: Math.min(...ls.map((l) => l.y0)),
-             x1: Math.max(...ls.map((l) => l.x1)), y1: Math.max(...ls.map((l) => l.y1)) };
-  });
+  const dark = new Uint8Array(n);
+  for (let i = 0; i < n; i++) dark[i] = mn[i] < DARK ? 1 : 0;
+
+  const lab = new Int32Array(n).fill(-1), stack = new Int32Array(n), comps = [];
+  for (let s = 0; s < n; s++) {
+    if (lab[s] >= 0) continue;
+    const id = comps.length, cls = dark[s];
+    let sp = 0, area = 0, x0 = w, y0 = h, x1 = 0, y1 = 0, sum = 0, sq = 0;
+    stack[sp++] = s; lab[s] = id;
+    while (sp) {
+      const p = stack[--sp], x = p % w, y = (p / w) | 0;
+      area++;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      const a = sm[p] / ct[p]; sum += a; sq += a * a;
+      if (x > 0 && lab[p - 1] < 0 && dark[p - 1] === cls) { lab[p - 1] = id; stack[sp++] = p - 1; }
+      if (x < w - 1 && lab[p + 1] < 0 && dark[p + 1] === cls) { lab[p + 1] = id; stack[sp++] = p + 1; }
+      if (y > 0 && lab[p - w] < 0 && dark[p - w] === cls) { lab[p - w] = id; stack[sp++] = p - w; }
+      if (y < h - 1 && lab[p + w] < 0 && dark[p + w] === cls) { lab[p + w] = id; stack[sp++] = p + w; }
+    }
+    comps.push({ id, cls, area, x0, y0, x1, y1, sum, sq, parent: -1 });
+  }
+  // Pour chaque tache sombre : dans quelle zone claire est-elle posée ?
+  for (let p = 0; p < n; p++) {
+    if (!dark[p]) continue;
+    const k = comps[lab[p]];
+    if (k.parent >= 0) continue;
+    const x = p % w, y = (p / w) | 0;
+    if (x > 0 && !dark[p - 1]) k.parent = lab[p - 1];
+    else if (x < w - 1 && !dark[p + 1]) k.parent = lab[p + 1];
+    else if (y > 0 && !dark[p - w]) k.parent = lab[p - w];
+    else if (y < h - 1 && !dark[p + w]) k.parent = lab[p + w];
+  }
+  return { W, H, f, w, h, n, lab, comps, d };
+}
+
+function findBubbles(S) {
+  const { comps, n } = S;
+  const kids = new Map();
+  for (const k of comps) {
+    if (k.cls !== 1 || k.parent < 0 || k.area < 3 || k.area > n * 0.004) continue;
+    const P = comps[k.parent];
+    if (k.x0 < P.x0 || k.y0 < P.y0 || k.x1 > P.x1 || k.y1 > P.y1) continue; // contour : pas une lettre
+    if (!kids.has(P.id)) kids.set(P.id, []);
+    kids.get(P.id).push(k);
+  }
+  const out = [];
+  for (const [pid, gl] of kids) {
+    const P = comps[pid];
+    if (P.cls !== 0 || P.area < Math.max(300, n * 0.0004) || P.area > n * 0.35) continue;
+    const g = gl.filter((k) => k.y1 - k.y0 >= 2 || k.x1 - k.x0 >= 2);
+    if (g.length < 2) continue;
+    const gArea = g.reduce((a, k) => a + k.area, 0);
+    const bw = P.x1 - P.x0 + 1, bh = P.y1 - P.y0 + 1;
+    const mean = P.sum / P.area, std = Math.sqrt(Math.max(0, P.sq / P.area - mean * mean));
+    const fill = (P.area + gArea) / (bw * bh), ink = gArea / (P.area + gArea);
+    if (mean < 120 || std > 32 || fill < 0.45 || ink < 0.01 || ink > 0.45) continue;
+    // les lettres ont une taille homogène (le bruit d’un décor, non)
+    const hs = g.map((k) => k.y1 - k.y0 + 1).sort((a, b) => a - b), mh = hs[hs.length >> 1];
+    if (g.filter((k) => { const t = k.y1 - k.y0 + 1; return t >= mh * 0.4 && t <= mh * 2.5; }).length < g.length * 0.6) continue;
+    out.push({
+      P, kids: g, mh, fill,
+      gb: { x0: Math.min(...g.map((k) => k.x0)), y0: Math.min(...g.map((k) => k.y0)),
+            x1: Math.max(...g.map((k) => k.x1)), y1: Math.max(...g.map((k) => k.y1)) },
+    });
+  }
+  // sens de lecture : de haut en bas, puis de gauche à droite (de droite à gauche pour le japonais)
+  out.sort((a, b) => a.P.y0 - b.P.y0 || a.P.x0 - b.P.x0);
+  return out.slice(0, 40);
+}
+
+function bubbleColor(S, rgb, b) {
+  const { P } = b, { f, w, lab, W } = S, r = [], g = [], bl = [];
+  const stepX = Math.max(1, ((P.x1 - P.x0) / 12) | 0), stepY = Math.max(1, ((P.y1 - P.y0) / 12) | 0);
+  for (let y = P.y0; y <= P.y1; y += stepY) for (let x = P.x0; x <= P.x1; x += stepX) {
+    if (lab[y * w + x] !== P.id) continue;
+    const o = ((y * f) * W + x * f) * 4;
+    r.push(rgb[o]); g.push(rgb[o + 1]); bl.push(rgb[o + 2]);
+  }
+  if (!r.length) return [255, 255, 255];
+  const med = (a) => a.sort((p, q) => p - q)[a.length >> 1];
+  return [med(r), med(g), med(bl)];
+}
+
+// Recadre la bulle : tout ce qui n’est pas la bulle ou ses lettres devient blanc (contour, dessin).
+function cropBubble(S, b) {
+  const { W, H, f, w, lab, comps, d, n } = S, { P } = b;
+  const memb = new Uint8Array(comps.length);
+  for (const k of comps) {
+    if (k.id === P.id) memb[k.id] = 1;
+    else if (k.cls === 1 && k.parent === P.id) memb[k.id] = 1;
+    else if (k.cls === 0 && k.area < n * 0.0003 && k.x0 >= P.x0 && k.y0 >= P.y0 && k.x1 <= P.x1 && k.y1 <= P.y1) memb[k.id] = 1; // intérieur des lettres (o, a, e…)
+  }
+  const pad = 2;
+  const X0 = Math.max(0, P.x0 * f - pad), Y0 = Math.max(0, P.y0 * f - pad);
+  const X1 = Math.min(W, (P.x1 + 1) * f + pad), Y1 = Math.min(H, (P.y1 + 1) * f + pad);
+  const cw = X1 - X0, ch = Y1 - Y0;
+  const base = document.createElement("canvas");
+  base.width = cw; base.height = ch;
+  const bctx = base.getContext("2d"), im = bctx.createImageData(cw, ch), o = im.data;
+  for (let y = 0; y < ch; y++) {
+    const ry = Math.min(S.h - 1, ((Y0 + y) / f) | 0) * w;
+    for (let x = 0; x < cw; x++) {
+      const i = (y * cw + x) * 4;
+      const v = memb[lab[ry + Math.min(w - 1, ((X0 + x) / f) | 0)]] ? d[((Y0 + y) * W + X0 + x) * 4] : 255;
+      o[i] = o[i + 1] = o[i + 2] = v; o[i + 3] = 255;
+    }
+  }
+  bctx.putImageData(im, 0, 0);
+  // Tesseract lit mieux des lettres hautes d’environ 30 px
+  const textH = Math.max(4, b.mh * f);
+  let s = Math.max(0.6, Math.min(3, 30 / textH));
+  s = Math.min(s, Math.sqrt(4e6 / (cw * ch)));
+  const out = document.createElement("canvas");
+  out.width = Math.max(16, Math.round(cw * s)); out.height = Math.max(16, Math.round(ch * s));
+  const octx = out.getContext("2d");
+  octx.fillStyle = "#fff"; octx.fillRect(0, 0, out.width, out.height);
+  octx.imageSmoothingQuality = "high";
+  octx.drawImage(base, 0, 0, out.width, out.height);
+  return out;
+}
+
+const PUNCT = /[\s.,!?'’"“”«»…:;\-–—~()\[\]¡¿]/g;
+function goodText(text, lang) {
+  const t = text.replace(/\s+/g, " ").trim();
+  if (!t || /[®©™|\\_<>{}=#@^*]/.test(t)) return false;
+  const core = t.replace(PUNCT, "");
+  if (!core) return false;
+  if (/^(jpn|jpn_vert|kor|chi_sim|chi_tra)$/.test(lang)) {
+    const cjk = (core.match(new RegExp("[" + CJK + "]", "g")) || []).length;
+    return cjk >= 1 && cjk / core.length >= 0.6;
+  }
+  const letters = (core.match(/\p{L}/gu) || []).length;
+  return letters >= 2 && letters / core.length >= 0.85 && /\p{L}{2}/u.test(core);
+}
+
+function cleanText(raw, lang) {
+  let t = raw.replace(/(^|\s)\|(?=['’\s]|$)/g, "$1I").replace(/[~_^`]+/g, " ").replace(/\s*\n\s*/g, " ").replace(/\s+/g, " ").trim();
+  if (/^(jpn|jpn_vert|kor|chi_sim|chi_tra)$/.test(lang)) t = t.replace(new RegExp("([" + CJK + "])\\s+(?=[" + CJK + "])", "g"), "$1");
+  return t;
 }
 
 async function translateAll(texts, from, to) {
@@ -220,30 +346,37 @@ async function translateAll(texts, from, to) {
   return out;
 }
 
-function draw(fig, groups, out, W, H) {
+function draw(fig, items, out, S) {
   const layer = fig.querySelector(".layer");
   layer.innerHTML = "";
-  const Wd = fig.clientWidth;
-  groups.forEach((g, i) => {
+  const Wd = fig.clientWidth, k = Wd / S.W;
+  items.forEach((it, i) => {
     if (!out[i]) return;
-    const pad = 0.008 * W;
-    const x = Math.max(0, g.x0 - pad), y = Math.max(0, g.y0 - pad);
-    const w = Math.min(W - x, g.x1 - g.x0 + 2 * pad), h = g.y1 - g.y0 + 2 * pad;
+    const { P, gb, f } = it;
+    const X0 = P.x0 * f, Y0 = P.y0 * f, X1 = (P.x1 + 1) * f, Y1 = (P.y1 + 1) * f;
+    const bw = X1 - X0, bh = Y1 - Y0;
+    // Zone recouverte : le texte d’origine, agrandi un peu pour loger la traduction, sans jamais toucher
+    // le contour de la bulle (on ne se fie pas à la taille de la bulle : sa pointe la déformerait).
+    const gw = (gb.x1 + 1 - gb.x0) * f, gh = (gb.y1 + 1 - gb.y0) * f;
+    const ex = Math.max(gw * 0.12, bw * 0.02), ey = Math.max(gh * 0.1, bh * 0.015);
+    const x0 = Math.max(X0 + bw * 0.05, gb.x0 * f - ex), y0 = Math.max(Y0 + bh * 0.03, gb.y0 * f - ey);
+    const x1 = Math.min(X1 - bw * 0.05, (gb.x1 + 1) * f + ex), y1 = Math.min(Y1 - bh * 0.03, (gb.y1 + 1) * f + ey);
     const d = document.createElement("div");
     d.className = "bub";
     d.textContent = out[i];
-    d.style.left = (x / W * 100) + "%";
-    d.style.top = (y / H * 100) + "%";
-    d.style.width = (w / W * 100) + "%";
-    d.style.minHeight = (h / H * 100) + "%";
+    d.style.left = (x0 / S.W * 100) + "%";
+    d.style.top = (y0 / S.H * 100) + "%";
+    d.style.width = ((x1 - x0) / S.W * 100) + "%";
+    d.style.height = ((y1 - y0) / S.H * 100) + "%";
+    d.style.background = "rgb(" + it.color.join(",") + ")";
     d.addEventListener("click", () => d.classList.toggle("peek"));
     layer.append(d);
-    const boxPx = h / W * Wd;
-    let px = Math.min(Wd * 0.06, Math.max(10, boxPx * 0.5));
-    for (let k = 0; k < 14; k++) {
+    const boxH = (y1 - y0) * k;
+    let px = Math.min(Wd * 0.07, Math.max(9, boxH * 0.9));
+    for (let t = 0; t < 24; t++) {
       d.style.fontSize = px + "px";
-      if (d.offsetHeight <= boxPx * 1.12 || px <= 9) break;
-      px *= 0.9;
+      if ((d.scrollHeight <= d.clientHeight + 1 && d.scrollWidth <= d.clientWidth + 1) || px <= 7) break;
+      px *= 0.92;
     }
     d.style.fontSize = (px / Wd * 100) + "cqw";
   });
@@ -258,15 +391,24 @@ async function processFig(fig) {
   try {
     const lang = $("src").value, to = $("tgt").value;
     const w = await getWorker(lang);
-    const c = prepare(img);
-    const { data } = await w.recognize(c, {}, { text: true, blocks: true });
-    if (my !== gen) return;
-    const groups = group(collectLines(data), lang === "jpn_vert");
-    if (groups.length) {
-      const out = await translateAll(groups.map((g) => g.text), GT[lang], to);
+    const P = prepare(img);
+    const S = segment(P);
+    const bubbles = findBubbles(S);
+    await w.setParameters({ tessedit_pageseg_mode: lang === "jpn_vert" ? "5" : "6" });
+    const items = [], texts = [];
+    for (const b of bubbles) {
+      if (my !== gen) return;
+      const { data } = await w.recognize(cropBubble(S, b));
+      const text = cleanText(data.text || "", lang);
+      if (data.confidence < 40 || !goodText(text, lang)) continue;
+      items.push({ P: b.P, gb: b.gb, f: S.f, fill: b.fill, color: bubbleColor(S, P.rgb, b) });
+      texts.push(text);
+    }
+    if (items.length) {
+      const out = await translateAll(texts, GT[lang], to);
       if (my !== gen) return;
       if (!out.some(Boolean)) throw new Error("traduction indisponible, réessaie dans un moment");
-      draw(fig, groups, out, c.width, c.height);
+      draw(fig, items, out, S);
     }
     done++; renderStatus();
   } catch (e) {
