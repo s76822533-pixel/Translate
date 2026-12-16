@@ -229,6 +229,26 @@ function segment(P) {
   return { W, H, f, w, h, n, lab, comps, d };
 }
 
+// Regroupe les lettres proches en blocs de texte : deux bulles collées (en forme de 8) ou une bulle à
+// plusieurs paragraphes donnent des blocs séparés, lus et traduits chacun pour soi.
+function textBlocks(g, mh) {
+  const p = g.map((_, i) => i);
+  const find = (i) => (p[i] === i ? i : (p[i] = find(p[i])));
+  for (let i = 0; i < g.length; i++) for (let j = i + 1; j < g.length; j++) {
+    const a = g[i], b = g[j];
+    const dx = Math.max(0, Math.max(a.x0, b.x0) - Math.min(a.x1, b.x1));
+    const dy = Math.max(0, Math.max(a.y0, b.y0) - Math.min(a.y1, b.y1));
+    if (dx < mh * 1.6 && dy < mh * 1.2) p[find(i)] = find(j);
+  }
+  const m = new Map();
+  g.forEach((k, i) => { const r = find(i); if (!m.has(r)) m.set(r, []); m.get(r).push(k); });
+  return [...m.values()].filter((ks) => ks.length >= 2).map((ks) => ({
+    kids: ks,
+    gb: { x0: Math.min(...ks.map((k) => k.x0)), y0: Math.min(...ks.map((k) => k.y0)),
+          x1: Math.max(...ks.map((k) => k.x1)), y1: Math.max(...ks.map((k) => k.y1)) },
+  })).sort((a, b) => a.gb.y0 - b.gb.y0 || a.gb.x0 - b.gb.x0);
+}
+
 function findBubbles(S) {
   const { comps, n } = S;
   const kids = new Map();
@@ -253,11 +273,8 @@ function findBubbles(S) {
     // les lettres ont une taille homogène (le bruit d’un décor, non)
     const hs = g.map((k) => k.y1 - k.y0 + 1).sort((a, b) => a - b), mh = hs[hs.length >> 1];
     if (g.filter((k) => { const t = k.y1 - k.y0 + 1; return t >= mh * 0.4 && t <= mh * 2.5; }).length < g.length * 0.6) continue;
-    out.push({
-      P, kids: g, mh, fill,
-      gb: { x0: Math.min(...g.map((k) => k.x0)), y0: Math.min(...g.map((k) => k.y0)),
-            x1: Math.max(...g.map((k) => k.x1)), y1: Math.max(...g.map((k) => k.y1)) },
-    });
+    const blocks = textBlocks(g, mh);
+    if (blocks.length) out.push({ P, mh, fill, blocks });
   }
   // sens de lecture : de haut en bas, puis de gauche à droite (de droite à gauche pour le japonais)
   out.sort((a, b) => a.P.y0 - b.P.y0 || a.P.x0 - b.P.x0);
@@ -278,7 +295,7 @@ function bubbleColor(S, rgb, b) {
 }
 
 // Recadre la bulle : tout ce qui n’est pas la bulle ou ses lettres devient blanc (contour, dessin).
-function cropBubble(S, b) {
+function cropBubble(S, b, blk) {
   const { W, H, f, w, lab, comps, d, n } = S, { P } = b;
   const memb = new Uint8Array(comps.length);
   for (const k of comps) {
@@ -286,9 +303,9 @@ function cropBubble(S, b) {
     else if (k.cls === 1 && k.parent === P.id) memb[k.id] = 1;
     else if (k.cls === 0 && k.area < n * 0.0003 && k.x0 >= P.x0 && k.y0 >= P.y0 && k.x1 <= P.x1 && k.y1 <= P.y1) memb[k.id] = 1; // intérieur des lettres (o, a, e…)
   }
-  const pad = 2;
-  const X0 = Math.max(0, P.x0 * f - pad), Y0 = Math.max(0, P.y0 * f - pad);
-  const X1 = Math.min(W, (P.x1 + 1) * f + pad), Y1 = Math.min(H, (P.y1 + 1) * f + pad);
+  const pad = Math.max(2, Math.round(b.mh * f * 0.5)), G = blk.gb;
+  const X0 = Math.max(0, Math.max(P.x0, G.x0) * f - pad), Y0 = Math.max(0, Math.max(P.y0, G.y0) * f - pad);
+  const X1 = Math.min(W, (Math.min(P.x1, G.x1) + 1) * f + pad), Y1 = Math.min(H, (Math.min(P.y1, G.y1) + 1) * f + pad);
   const cw = X1 - X0, ch = Y1 - Y0;
   const base = document.createElement("canvas");
   base.width = cw; base.height = ch;
@@ -314,6 +331,10 @@ function cropBubble(S, b) {
   octx.drawImage(base, 0, 0, out.width, out.height);
   return out;
 }
+
+const LET = " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const MARKS = ".,!?'’\"“”…:;-–—()";
+const WHITELIST = { eng: LET + MARKS, spa: LET + "ÁÉÍÓÚÑÜáéíóúñü¿¡" + MARKS };
 
 const PUNCT = /[\s.,!?'’"“”«»…:;\-–—~()\[\]¡¿]/g;
 function goodText(text, lang) {
@@ -394,15 +415,20 @@ async function processFig(fig) {
     const P = prepare(img);
     const S = segment(P);
     const bubbles = findBubbles(S);
-    await w.setParameters({ tessedit_pageseg_mode: lang === "jpn_vert" ? "5" : "6" });
+    // Anglais / espagnol : lettres et ponctuation seulement. Les chiffres n’y sont presque jamais de vrais
+    // chiffres : c’est ce qui lisait « IS » comme « 5 » ou « I » comme « 1 ».
+    await w.setParameters({ tessedit_pageseg_mode: lang === "jpn_vert" ? "5" : "6", tessedit_char_whitelist: WHITELIST[lang] || "" });
     const items = [], texts = [];
     for (const b of bubbles) {
-      if (my !== gen) return;
-      const { data } = await w.recognize(cropBubble(S, b));
-      const text = cleanText(data.text || "", lang);
-      if (data.confidence < 40 || !goodText(text, lang)) continue;
-      items.push({ P: b.P, gb: b.gb, f: S.f, fill: b.fill, color: bubbleColor(S, P.rgb, b) });
-      texts.push(text);
+      const color = bubbleColor(S, P.rgb, b);
+      for (const blk of b.blocks) {
+        if (my !== gen) return;
+        const { data } = await w.recognize(cropBubble(S, b, blk));
+        const text = cleanText(data.text || "", lang);
+        if (data.confidence < 40 || !goodText(text, lang)) continue;
+        items.push({ P: b.P, gb: blk.gb, f: S.f, fill: b.fill, color });
+        texts.push(text);
+      }
     }
     if (items.length) {
       const out = await translateAll(texts, GT[lang], to);
