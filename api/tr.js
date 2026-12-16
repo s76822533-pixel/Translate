@@ -23,6 +23,16 @@ async function viaMyMemory(q, from, to) {
   return t;
 }
 
+// Les scans sont presque toujours en MAJUSCULES, que les traducteurs automatiques comprennent mal
+// (ils prennent les mots pour des sigles ou des noms propres). On repasse en casse de phrase avant de traduire.
+function sentenceCase(q, from) {
+  if (!/\p{L}{2}/u.test(q) || /\p{Ll}/u.test(q)) return q; // déjà en casse normale, ou pas de lettres
+  if (/^(ja|ko|zh-CN|zh-TW)$/.test(from)) return q;
+  let t = q.toLowerCase();
+  if (from === "en" || from === "auto") t = t.replace(/\bi\b/g, "I").replace(/\bi(?=['’](?:m|ll|ve|d)\b)/g, "I");
+  return t.replace(/(^|[.!?…]+\s+|["“¿¡]\s*)(\p{L})/gu, (_, a, b) => a + b.toUpperCase());
+}
+
 // Limite le nombre de requêtes simultanées pour éviter d'être bloqué (429).
 async function pool(items, n, fn) {
   const out = new Array(items.length);
@@ -42,7 +52,7 @@ module.exports = async (req, res) => {
     const to = LANGS.has(body && body.to) && body.to !== "auto" ? body.to : "fr";
     if (!Array.isArray(texts) || texts.length > 40) return res.status(400).json({ error: "texts invalide" });
     const one = async (t) => {
-      const q = String(t).slice(0, 1500).trim();
+      const q = sentenceCase(String(t).slice(0, 1500).trim(), from);
       if (!q) return "";
       // Un résultat identique au texte d'origine = non traduit : on essaie l'autre service avant de l'accepter.
       const norm = (x) => x.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
