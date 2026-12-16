@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f1115">
+<title>Scan Translate</title>
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<style>
+  :root { --bg:#0f1115; --panel:#1a1d24; --ink:#eceef2; --muted:#9aa0ac; --line:#2b2f39; --accent:#7f9bff; --accent-ink:#10131a; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.45 -apple-system,"SF Pro Text",system-ui,sans-serif; }
+  header { max-width:720px; margin:0 auto; padding:calc(14px + env(safe-area-inset-top,0px)) 14px 10px; }
+  h1 { font-size:1.2rem; margin:0 0 10px; }
+  .row { display:flex; gap:8px; margin-bottom:8px; }
+  .row > * { flex:1; min-width:0; }
+  input, select, button { min-height:46px; border-radius:12px; border:1px solid var(--line); background:var(--panel); color:var(--ink); font:inherit; padding:0 12px; width:100%; }
+  button { cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:var(--accent-ink); font-weight:600; flex:0 0 90px; }
+  :focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
+  #reader { max-width:720px; margin:0 auto; }
+  figure { position:relative; margin:0; container-type:inline-size; }
+  figure img { display:block; width:100%; height:auto; min-height:80px; }
+  .layer { position:absolute; inset:0; }
+  .bub { position:absolute; display:flex; align-items:center; justify-content:center; text-align:center;
+    background:#fff; color:#111; box-shadow:0 0 0 2px #fff; border-radius:.6em; padding:.25em .4em; line-height:1.15;
+    font-weight:600; word-break:break-word; hyphens:auto; }
+  .bub.peek { opacity:0; }
+  body.orig .layer { display:none; }
+  figure.busy::after { content:"Traduction…"; position:absolute; top:8px; left:8px; background:rgba(0,0,0,.7); color:#fff; font-size:12px; padding:3px 8px; border-radius:99px; }
+  figure.err::after { content:"Page non lue"; position:absolute; top:8px; left:8px; background:rgba(150,30,30,.85); color:#fff; font-size:12px; padding:3px 8px; border-radius:99px; }
+  #bar { position:fixed; left:0; right:0; bottom:0; display:flex; gap:8px; align-items:center; justify-content:space-between;
+    padding:8px 12px calc(8px + env(safe-area-inset-bottom,0px)); background:rgba(15,17,21,.92); border-top:1px solid var(--line); }
+  #status { color:var(--muted); font-size:.85rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #orig { width:auto; min-height:38px; padding:0 14px; flex:0 0 auto; }
+  main { padding-bottom:70px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Scan Translate</h1>
+  <form id="f" class="row">
+    <input id="url" type="url" inputmode="url" placeholder="Lien du chapitre" autocomplete="off" aria-label="Lien du chapitre">
+    <button class="primary" type="submit">Lire</button>
+  </form>
+  <div class="row">
+    <select id="src" aria-label="Langue du scan">
+      <option value="eng">Scan en anglais</option>
+      <option value="jpn">Scan en japonais</option>
+      <option value="jpn_vert">Japonais vertical</option>
+      <option value="kor">Scan en coréen</option>
+      <option value="chi_sim">Chinois simplifié</option>
+      <option value="chi_tra">Chinois traditionnel</option>
+      <option value="spa">Scan en espagnol</option>
+    </select>
+    <select id="tgt" aria-label="Langue de traduction">
+      <option value="fr">Vers le français</option>
+      <option value="en">Vers l’anglais</option>
+      <option value="es">Vers l’espagnol</option>
+    </select>
+  </div>
+  <div class="row"><button id="paste" type="button">Coller le lien copié</button></div>
+</header>
+<main id="reader"></main>
+<div id="bar">
+  <span id="status" role="status" aria-live="polite">Colle le lien d’un chapitre.</span>
+  <button id="orig" type="button" aria-pressed="false">Original</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const GT = { eng:"en", jpn:"ja", jpn_vert:"ja", kor:"ko", chi_sim:"zh-CN", chi_tra:"zh-TW", spa:"es" };
+const CJK = "\\u3000-\\u9fff\\uac00-\\ud7af";
+const CJK_RX = new RegExp("[" + CJK + "]");
+const store = {
+  get: (k, d) => { try { return localStorage.getItem(k) || d; } catch (_) { return d; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} },
+};
+const status = (t) => { $("status").textContent = t; };
+
+$("src").value = store.get("src", "eng");
+$("tgt").value = store.get("tgt", "fr");
+
+let queue = [], busy = false, worker = null, workerLang = "", total = 0, done = 0, gen = 0;
+
+const obs = new IntersectionObserver((entries) => {
+  for (const e of entries) {
+    if (!e.isIntersecting) continue;
+    obs.unobserve(e.target);
+    queue.push(e.target);
+  }
+  run();
+}, { rootMargin: "1500px 0px" });
+
+async function readChapter(u) {
+  gen++; queue = []; total = 0; done = 0;
+  $("reader").querySelectorAll("figure").forEach((f) => obs.unobserve(f));
+  $("reader").innerHTML = "";
+  status("Chargement de la page…");
+  const r = await fetch("/api/page?u=" + encodeURIComponent(u));
+  let j;
+  try { j = await r.json(); } catch (_) { throw new Error("le serveur n’a pas répondu (" + r.status + ")"); }
+  if (!r.ok) throw new Error(j.error || "Erreur");
+  if (!j.images.length) throw new Error("Aucune image trouvée sur cette page.");
+  for (const src of j.images) {
+    const fig = document.createElement("figure");
+    const img = new Image();
+    img.alt = "";
+    img.loading = "lazy";
+    img.src = "/api/img?u=" + encodeURIComponent(src) + "&r=" + encodeURIComponent(j.page);
+    const layer = document.createElement("div");
+    layer.className = "layer";
+    fig.append(img, layer);
+    $("reader").append(fig);
+    img.addEventListener("load", () => {
+      if (img.naturalWidth < 300) { fig.remove(); return; }
+      if (fig.dataset.ok) return;
+      fig.dataset.ok = "1"; total++; obs.observe(fig); renderStatus();
+    });
+    img.addEventListener("error", () => {
+      // Image refusée par le proxy (trop lourde, bloquée…) : on tente le lien direct.
+      if (!img.dataset.direct) { img.dataset.direct = "1"; img.crossOrigin = "anonymous"; img.src = src; }
+      else if (img.crossOrigin) { img.removeAttribute("crossorigin"); img.src = src; }
+      else fig.remove();
+    });
+  }
+  status(j.images.length + " images trouvées, lecture en cours…");
+}
+
+function renderStatus() { status(done + " / " + total + " pages traduites"); }
+
+async function getWorker(lang) {
+  if (worker && workerLang === lang) return worker;
+  if (worker) { await worker.terminate(); worker = null; }
+  worker = await Tesseract.createWorker(lang, 1, {
+    logger: (m) => {
+      if (m.status && m.status.indexOf("loading") === 0)
+        status("Téléchargement de la langue " + Math.round((m.progress || 0) * 100) + " %");
+    },
+  });
+  await worker.setParameters({ tessedit_pageseg_mode: "11" });
+  workerLang = lang;
+  return worker;
+}
+
+async function run() {
+  if (busy) return;
+  busy = true;
+  try {
+    while (queue.length) {
+      queue.sort((a, b) => [...a.parentNode.children].indexOf(a) - [...b.parentNode.children].indexOf(b));
+      await processFig(queue.shift());
+    }
+  } finally { busy = false; if (queue.length) run(); }
+}
+
+function prepare(img) {
+  const w = img.naturalWidth, h = img.naturalHeight;
+  // Agrandit les petites pages pour l’OCR, sans dépasser les limites de canvas d’iOS (~16 Mpx, 16384 px).
+  let s = Math.max(1, Math.min(2, Math.sqrt(5e6 / (w * h))));
+  s = Math.min(s, Math.sqrt(16e6 / (w * h)), 16000 / h, 16000 / w);
+  const c = document.createElement("canvas");
+  c.width = Math.round(w * s); c.height = Math.round(h * s);
+  const ctx = c.getContext("2d");
+  ctx.drawImage(img, 0, 0, c.width, c.height);
+  const px = ctx.getImageData(0, 0, c.width, c.height), d = px.data;
+  for (let i = 0; i < d.length; i += 4) {
+    let g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    g = Math.max(0, Math.min(255, (g - 128) * 1.3 + 128));
+    d[i] = d[i + 1] = d[i + 2] = g;
+  }
+  ctx.putImageData(px, 0, 0);
+  return c;
+}
+
+function collectLines(d) {
+  const ls = [];
+  for (const b of d.blocks || []) for (const p of b.paragraphs || []) for (const l of p.lines || []) ls.push(l);
+  if (!ls.length) for (const l of d.lines || []) ls.push(l);
+  return ls
+    .map((l) => ({ text: (l.text || "").replace(/(^|\s)\|(?=['’\s]|$)/g, "$1I").replace(/[|_~]+/g, " ").trim(), conf: l.confidence, x0: l.bbox.x0, y0: l.bbox.y0, x1: l.bbox.x1, y1: l.bbox.y1 }))
+    .filter((l) => l.conf >= 40 && l.text.length > 1 && /[\p{L}\p{N}]/u.test(l.text));
+}
+
+function group(lines, vert) {
+  const p = lines.map((_, i) => i);
+  const f = (i) => (p[i] === i ? i : (p[i] = f(p[i])));
+  for (let i = 0; i < lines.length; i++) for (let j = i + 1; j < lines.length; j++) {
+    const a = lines[i], b = lines[j];
+    const wa = a.x1 - a.x0, wb = b.x1 - b.x0, ha = a.y1 - a.y0, hb = b.y1 - b.y0;
+    const gapY = Math.max(a.y0, b.y0) - Math.min(a.y1, b.y1);
+    const gapX = Math.max(a.x0, b.x0) - Math.min(a.x1, b.x1);
+    const ovX = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
+    const ovY = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+    const rowsNear = gapY < Math.max(ha, hb) * 0.9 && ovX > Math.min(wa, wb) * 0.3;
+    const colsNear = vert && gapX < Math.max(wa, wb) * 0.9 && ovY > Math.min(ha, hb) * 0.3;
+    if (rowsNear || colsNear) p[f(i)] = f(j);
+  }
+  const m = new Map();
+  lines.forEach((l, i) => { const r = f(i); if (!m.has(r)) m.set(r, []); m.get(r).push(l); });
+  return [...m.values()].map((ls) => {
+    ls.sort(vert ? (a, b) => b.x0 - a.x0 || a.y0 - b.y0 : (a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+    let text = ls.map((l) => l.text).join(CJK_RX.test(ls[0].text) ? "" : " ").replace(/\s+/g, " ").trim();
+    text = text.replace(new RegExp("([" + CJK + "])\\s+(?=[" + CJK + "])", "g"), "$1");
+    return { text, x0: Math.min(...ls.map((l) => l.x0)), y0: Math.min(...ls.map((l) => l.y0)),
+             x1: Math.max(...ls.map((l) => l.x1)), y1: Math.max(...ls.map((l) => l.y1)) };
+  });
+}
+
+async function translateAll(texts, from, to) {
+  const out = [];
+  for (let i = 0; i < texts.length; i += 30) {
+    const r = await fetch("/api/tr", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ texts: texts.slice(i, i + 30), from, to }) });
+    if (!r.ok) throw new Error("Traduction indisponible");
+    out.push(...(await r.json()).out);
+  }
+  return out;
+}
+
+function draw(fig, groups, out, W, H) {
+  const layer = fig.querySelector(".layer");
+  layer.innerHTML = "";
+  const Wd = fig.clientWidth;
+  groups.forEach((g, i) => {
+    if (!out[i]) return;
+    const pad = 0.008 * W;
+    const x = Math.max(0, g.x0 - pad), y = Math.max(0, g.y0 - pad);
+    const w = Math.min(W - x, g.x1 - g.x0 + 2 * pad), h = g.y1 - g.y0 + 2 * pad;
+    const d = document.createElement("div");
+    d.className = "bub";
+    d.textContent = out[i];
+    d.style.left = (x / W * 100) + "%";
+    d.style.top = (y / H * 100) + "%";
+    d.style.width = (w / W * 100) + "%";
+    d.style.minHeight = (h / H * 100) + "%";
+    d.addEventListener("click", () => d.classList.toggle("peek"));
+    layer.append(d);
+    const boxPx = h / W * Wd;
+    let px = Math.min(Wd * 0.06, Math.max(10, boxPx * 0.5));
+    for (let k = 0; k < 14; k++) {
+      d.style.fontSize = px + "px";
+      if (d.offsetHeight <= boxPx * 1.12 || px <= 9) break;
+      px *= 0.9;
+    }
+    d.style.fontSize = (px / Wd * 100) + "cqw";
+  });
+}
+
+async function processFig(fig) {
+  const img = fig.querySelector("img");
+  const my = gen;
+  if (!fig.isConnected) return;
+  fig.classList.remove("err");
+  fig.classList.add("busy");
+  try {
+    const lang = $("src").value, to = $("tgt").value;
+    const w = await getWorker(lang);
+    const c = prepare(img);
+    const { data } = await w.recognize(c, {}, { text: true, blocks: true });
+    if (my !== gen) return;
+    const groups = group(collectLines(data), lang === "jpn_vert");
+    if (groups.length) {
+      const out = await translateAll(groups.map((g) => g.text), GT[lang], to);
+      if (my !== gen) return;
+      if (!out.some(Boolean)) throw new Error("traduction indisponible, réessaie dans un moment");
+      draw(fig, groups, out, c.width, c.height);
+    }
+    done++; renderStatus();
+  } catch (e) {
+    if (my !== gen) return;
+    fig.classList.add("err");
+    status("Erreur : " + (e && e.name === "SecurityError" ? "ce site interdit la lecture de cette image" : (e && e.message) || e));
+  } finally { fig.classList.remove("busy"); }
+}
+
+function reprocess() {
+  gen++; queue = []; done = 0;
+  document.querySelectorAll("#reader figure[data-ok]").forEach((fig) => {
+    fig.querySelector(".layer").innerHTML = "";
+    fig.classList.remove("err");
+    obs.unobserve(fig); obs.observe(fig);
+  });
+  renderStatus();
+}
+
+$("f").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const u = $("url").value.trim();
+  if (!u) return;
+  try { await readChapter(u); } catch (err) { status("Erreur : " + err.message); }
+});
+$("paste").addEventListener("click", async () => {
+  try {
+    $("url").value = (await navigator.clipboard.readText()).trim();
+    if ($("url").value) $("f").requestSubmit();
+  } catch (_) { status("Accès au presse-papiers refusé : colle le lien à la main."); }
+});
+$("orig").addEventListener("click", () => {
+  const on = document.body.classList.toggle("orig");
+  $("orig").setAttribute("aria-pressed", String(on));
+  $("orig").textContent = on ? "Traduit" : "Original";
+});
+$("src").addEventListener("change", () => { store.set("src", $("src").value); reprocess(); });
+$("tgt").addEventListener("change", () => { store.set("tgt", $("tgt").value); reprocess(); });
+
+const initial = new URLSearchParams(location.search).get("u");
+if (initial) { $("url").value = initial; $("f").requestSubmit(); }
+</script>
+</body>
+</html>
