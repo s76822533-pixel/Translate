@@ -87,7 +87,10 @@ module.exports = async (req, res) => {
       // Un résultat identique au texte d'origine = non traduit : on essaie l'autre service avant de l'accepter.
       const norm = (x) => x.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
       let same = "";
+      let first = true;
       for (const svc of [viaLibre, viaGoogle, viaGoogle, viaMyMemory]) {
+        if (svc === viaGoogle && !first) await new Promise((r) => setTimeout(r, 400)); // petite pause avant le 2e essai
+        if (svc === viaGoogle) first = false;
         try {
           const r = await svc(q, from, to);
           if (!r) continue;

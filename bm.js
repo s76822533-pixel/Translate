@@ -210,7 +210,7 @@ function cleanText(raw, lang) {
 var css = document.createElement("style");
 css.textContent =
   ".st-layer{position:absolute;z-index:2147483000;pointer-events:none;container-type:inline-size}" +
-  ".st-bub{position:absolute;display:flex;align-items:center;justify-content:center;text-align:center;background:#fff;color:#111;border-radius:.9em;padding:.1em .3em;line-height:1.15;font:600 12px/1.15 -apple-system,system-ui,sans-serif;word-break:break-word;hyphens:auto;overflow:hidden;pointer-events:auto}" +
+  ".st-bub{position:absolute;display:flex;align-items:center;justify-content:center;text-align:center;background:#fff;color:#111;border-radius:.9em;padding:.1em .3em;line-height:1.15;font:600 12px/1.15 -apple-system,system-ui,sans-serif;word-break:normal;overflow-wrap:normal;hyphens:manual;overflow:hidden;pointer-events:auto}" +
   ".st-bub.peek{opacity:0}" +
   "#st-bar{position:fixed;left:8px;right:8px;bottom:calc(8px + env(safe-area-inset-bottom,0px));z-index:2147483647;display:flex;gap:8px;align-items:center;padding:8px 12px;background:rgba(15,17,21,.94);color:#eceef2;border-radius:14px;font:14px/1.3 -apple-system,system-ui,sans-serif}" +
   "#st-bar span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
@@ -310,6 +310,7 @@ function draw(layer, items, out, S) {
       if ((d.scrollHeight <= d.clientHeight + 1 && d.scrollWidth <= d.clientWidth + 1) || px <= 7) break;
       px *= 0.92;
     }
+    if (d.scrollWidth > d.clientWidth + 1) d.style.overflowWrap = "anywhere";
     d.style.fontSize = (px / Wd * 100) + "cqw";
   });
 }
@@ -327,11 +328,22 @@ async function processImg(img, my, lang, to) {
       var data = (await w.recognize(cropBubble(S, b, blk))).data;
       var text = cleanText(data.text || "", lang);
       if (data.confidence < 40 || !goodText(text, lang)) continue;
+      if (/^(eng|spa)$/.test(lang) && text.replace(/[^A-Za-z\u00c0-\u00ff]/g, "").length <= 3 && !/[AEIOUYaeiouy\u00c0-\u00ff]/.test(text) && data.confidence < 85) continue;
       items.push({ P: b.P, gb: blk.gb, f: S.f, color: color }); texts.push(text);
     }
   }
   if (!items.length) return 0;
   var out = await translateAll(texts, GT[lang], to);
+  for (var tr = 0; tr < 3 && my === gen; tr++) {
+    var miss = [];
+    out.forEach(function (o, i) { if (!o) miss.push(i); });
+    if (!miss.length || miss.length === out.length && tr === 2) break;
+    await new Promise(function (r) { setTimeout(r, 1200 * (tr + 1)); });
+    try {
+      var again = await translateAll(miss.map(function (i) { return texts[i]; }), GT[lang], to);
+      miss.forEach(function (i, j) { out[i] = again[j] || out[i]; });
+    } catch (_) {}
+  }
   if (my !== gen) return 0;
   if (!out.some(Boolean)) throw new Error("traduction indisponible, r\u00e9essaie dans un moment");
   draw(makeLayer(img), items, out, S);
