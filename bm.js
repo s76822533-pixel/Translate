@@ -350,11 +350,12 @@ async function processImg(img, my, lang, to) {
   return items.length;
 }
 var seen = new WeakSet(), stats = { pages: 0, bubbles: 0, errs: 0, firstErr: null }, timer = null;
-function absTop(i) { return i.getBoundingClientRect().top + scrollY; }
+// La page que tu regardes passe en premier, puis les plus proches de l'\u00e9cran.
+function dist(i) { var r = i.getBoundingClientRect(); return Math.abs((r.top + r.bottom) / 2 - innerHeight / 2); }
 function candidates() {
   return Array.prototype.slice.call(document.images).filter(function (i) {
     return !seen.has(i) && i.complete && i.naturalWidth >= 300 && i.naturalHeight >= 300 && i.getBoundingClientRect().width >= 200;
-  }).sort(function (p, q) { return absTop(p) - absTop(q); });
+  }).sort(function (p, q) { return dist(p) - dist(q); });
 }
 // Beaucoup de sites ne chargent les pages qu'au d\u00e9filement : on force le chargement de toutes les images.
 function eagerLoad() {
@@ -380,7 +381,7 @@ async function pump() {
     while (my === gen && (c = candidates()).length) {
       var img = c[0];
       seen.add(img);
-      status("Page " + (stats.pages + stats.errs + 1) + "\u2026 (" + stats.bubbles + " bulles)");
+      status("Page " + (stats.pages + stats.errs + 1) + " / " + (stats.pages + stats.errs + c.length) + "\u2026 (" + stats.bubbles + " bulles)");
       try { stats.bubbles += await processImg(img, my, $("st-src").value, $("st-to").value); stats.pages++; }
       catch (e) {
         if (my !== gen) return;
