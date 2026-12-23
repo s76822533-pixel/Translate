@@ -5,6 +5,7 @@ const { UA, safeFetch } = require("./_lib");
 const MAX = 4.4 * 1024 * 1024;
 
 module.exports = async (req, res) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
   try {
     const headers = { "user-agent": UA, accept: "image/avif,image/webp,image/*,*/*;q=0.8" };
     const ref = String(req.query.r || "");

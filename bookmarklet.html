@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
+<title>Scan Translate – Favori</title>
+<style>
+body{margin:0;background:#0f1115;color:#eceef2;font:16px/1.5 -apple-system,system-ui,sans-serif}
+main{max-width:640px;margin:0 auto;padding:20px 16px 60px}
+h1{font-size:1.25rem} li{margin:.6em 0}
+textarea{width:100%;min-height:110px;background:#1a1d24;color:#eceef2;border:1px solid #2b2f39;border-radius:12px;padding:10px;font:12px/1.4 ui-monospace,monospace}
+button,a.btn{display:inline-block;min-height:46px;line-height:46px;padding:0 18px;border-radius:12px;border:0;background:#7f9bff;color:#10131a;font:600 16px system-ui;text-decoration:none;cursor:pointer}
+.note{color:#9aa0ac;font-size:.9rem}
+</style></head><body><main>
+<h1>Traduire directement sur le site du chapitre</h1>
+<p>Certains sites bloquent les serveurs mais pas ton navigateur. Ce favori lit les images dans ton navigateur : rien à télécharger ni à téléverser.</p>
+<ol>
+<li>Appuie sur <b>Copier le favori</b>.</li>
+<li>Ajoute n’importe quelle page en favori (Safari : bouton Partager → <i>Ajouter un favori</i>).</li>
+<li>Modifie ce favori : remplace son adresse par ce que tu viens de copier (Safari : Favoris → Modifier → ouvre-le → Adresse).</li>
+<li>Ouvre le chapitre sur le site de scans, fais défiler pour charger les pages, puis ouvre ce favori. Une barre apparaît en bas.</li>
+</ol>
+<p><button id="copy" type="button">Copier le favori</button></p>
+<p id="msg" class="note" role="status"></p>
+<textarea id="code" readonly aria-label="Code du favori"></textarea>
+<p class="note">Si le site refuse (« script bloqué » ou « interdit la lecture »), c’est sa politique de sécurité : le favori ne peut pas y fonctionner.</p>
+<script>
+var code = "javascript:(function(){var s=document.createElement('script');s.src='" + location.origin + "/bm.js?'+Date.now();s.onerror=function(){alert('Scan Translate : ce site bloque le script.')};document.head.appendChild(s)})();";
+document.getElementById("code").value = code;
+document.getElementById("copy").onclick = function () {
+  var m = document.getElementById("msg");
+  (navigator.clipboard ? navigator.clipboard.writeText(code) : Promise.reject()).then(
+    function () { m.textContent = "Copié."; },
+    function () { var t = document.getElementById("code"); t.select(); t.setSelectionRange(0, 99999); m.textContent = "Sélectionné : fais Copier."; });
+};
+</script></main></body></html>
