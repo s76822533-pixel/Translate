@@ -337,33 +337,57 @@ async function processImg(img, my, lang, to) {
   draw(makeLayer(img), items, out, S);
   return items.length;
 }
-async function run() {
+var seen = new WeakSet(), stats = { pages: 0, bubbles: 0, errs: 0, firstErr: null }, timer = null;
+function absTop(i) { return i.getBoundingClientRect().top + scrollY; }
+function candidates() {
+  return Array.prototype.slice.call(document.images).filter(function (i) {
+    return !seen.has(i) && i.complete && i.naturalWidth >= 300 && i.naturalHeight >= 300 && i.getBoundingClientRect().width >= 200;
+  }).sort(function (p, q) { return absTop(p) - absTop(q); });
+}
+// Beaucoup de sites ne chargent les pages qu'au d\u00e9filement : on force le chargement de toutes les images.
+function eagerLoad() {
+  Array.prototype.forEach.call(document.querySelectorAll("img"), function (i) {
+    try {
+      if (i.loading === "lazy") i.loading = "eager";
+      var d = i.dataset || {}, real = d.src || d.lazySrc || d.original || d.url;
+      var cur = i.getAttribute("src") || "";
+      if (real && (!cur || /^data:|placeholder|blank|loading|spacer/i.test(cur))) i.src = real;
+    } catch (_) {}
+  });
+}
+function report(idle) {
+  if (stats.firstErr && !stats.bubbles && !stats.pages) { status("Erreur : " + stats.firstErr.message); return; }
+  status(stats.bubbles + " bulles traduites, " + stats.pages + " pages lues" + (stats.errs ? " (" + stats.errs + " illisibles)" : "") + (idle ? "" : "\u2026"));
+}
+async function pump() {
   if (running) return;
   running = true;
-  var my = ++gen, to = $("st-to").value;
-  layers.forEach(function (l) { l.remove(); }); layers = [];
-  var lang = $("st-src").value;
+  var my = gen;
   try {
-    var imgs = Array.prototype.slice.call(document.images).filter(function (i) {
-      return i.complete && i.naturalWidth >= 300 && i.naturalHeight >= 300 && i.getBoundingClientRect().width >= 200;
-    });
-    if (!imgs.length) throw new Error("aucune image de page trouv\u00e9e (fais d\u00e9filer pour les charger, puis relance)");
-    var done = 0, bubblesTotal = 0, firstErr = null;
-    for (var i = 0; i < imgs.length; i++) {
-      if (my !== gen) return;
-      status("Page " + (i + 1) + " / " + imgs.length + "\u2026");
-      try { bubblesTotal += await processImg(imgs[i], my, lang, to); }
-      catch (e) { if (!firstErr) firstErr = e; }
-      done++;
+    var c;
+    while (my === gen && (c = candidates()).length) {
+      var img = c[0];
+      seen.add(img);
+      status("Page " + (stats.pages + stats.errs + 1) + "\u2026 (" + stats.bubbles + " bulles)");
+      try { stats.bubbles += await processImg(img, my, $("st-src").value, $("st-to").value); stats.pages++; }
+      catch (e) {
+        if (my !== gen) return;
+        stats.errs++;
+        if (!stats.firstErr) stats.firstErr = e;
+        if (e && e.name === "SecurityError") stats.firstErr = new Error("ce site interdit la lecture de ses images");
+      }
     }
-    if (my !== gen) return;
-    if (firstErr && !bubblesTotal) throw firstErr;
-    status(bubblesTotal + " bulles traduites sur " + imgs.length + " pages" + (firstErr ? " (certaines pages illisibles)" : ""));
-  } catch (e) {
-    var m = e && e.message || String(e);
-    if (e && e.name === "SecurityError") m = "ce site interdit la lecture de ses images";
-    status("Erreur : " + m);
+    if (my === gen) report(true);
   } finally { running = false; }
+}
+function run() {
+  gen++; seen = new WeakSet();
+  stats = { pages: 0, bubbles: 0, errs: 0, firstErr: null };
+  layers.forEach(function (l) { l.remove(); }); layers = [];
+  status("Chargement des pages\u2026");
+  eagerLoad();
+  setTimeout(pump, 50);
+  if (!timer) timer = setInterval(function () { eagerLoad(); pump(); }, 2000);
 }
 window.__stRun = run;
 addEventListener("resize", function () { layers.forEach(function (l) { l._pos && l._pos(); }); });
@@ -374,7 +398,7 @@ $("st-orig").addEventListener("click", function () {
   $("st-orig").textContent = on ? "Traduit" : "Original";
 });
 $("st-x").addEventListener("click", function () {
-  gen++; layers.forEach(function (l) { l.remove(); }); layers = []; bar.remove(); css.remove();
+  gen++; clearInterval(timer); layers.forEach(function (l) { l.remove(); }); layers = []; bar.remove(); css.remove();
   document.body.classList.remove("st-orig"); window.__stRun = null;
 });
 run();
